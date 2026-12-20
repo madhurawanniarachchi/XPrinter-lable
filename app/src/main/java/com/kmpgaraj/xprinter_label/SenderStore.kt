@@ -2,7 +2,7 @@ package com.kmpgaraj.xprinter_label
 
 import android.content.Context
 import androidx.core.content.edit
-import com.kmpgaraj.xprinter_label.printer.Party
+import com.kmpgaraj.xprinter_label.printer.Sender
 
 /**
  * Remembers the sender of Address labels between launches, so it does not have to be
@@ -13,31 +13,26 @@ class SenderStore(context: Context) {
 
     private val prefs = context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 
-    /** The sender saved last time, or an empty [Party] when none was saved. */
-    fun load(): Party = Party(
-        name = prefs.getString(KEY_NAME, "").orEmpty(),
-        address = prefs.getString(KEY_ADDRESS, "").orEmpty(),
-        postcodeCity = prefs.getString(KEY_POSTCODE_CITY, "").orEmpty(),
-        country = prefs.getString(KEY_COUNTRY, "").orEmpty(),
-        phone = prefs.getString(KEY_PHONE, "").orEmpty()
+    /** The sender saved last time, or the default [Sender] when none was saved. */
+    fun load(): Sender = Sender(
+        // A name that was cleared on purpose is saved as empty and stays empty.
+        name = prefs.getString(KEY_NAME, null) ?: Sender.DEFAULT_NAME,
+        contact = prefs.getString(KEY_CONTACT, "").orEmpty()
     )
 
-    fun save(party: Party) {
+    fun save(sender: Sender) {
         prefs.edit {
-            putString(KEY_NAME, party.name)
-            putString(KEY_ADDRESS, party.address)
-            putString(KEY_POSTCODE_CITY, party.postcodeCity)
-            putString(KEY_COUNTRY, party.country)
-            putString(KEY_PHONE, party.phone)
+            // Drop what earlier versions kept (address, postcode, country).
+            clear()
+            putString(KEY_NAME, sender.name)
+            putString(KEY_CONTACT, sender.contact)
         }
     }
 
     private companion object {
         const val FILE = "sender"
-        const val KEY_NAME = "name"
-        const val KEY_ADDRESS = "address"
-        const val KEY_POSTCODE_CITY = "postcode_city"
-        const val KEY_COUNTRY = "country"
-        const val KEY_PHONE = "phone"
+        // Not "name": earlier versions kept a different name under that key, which must not show up here.
+        const val KEY_NAME = "sender_name"
+        const val KEY_CONTACT = "contact"
     }
 }

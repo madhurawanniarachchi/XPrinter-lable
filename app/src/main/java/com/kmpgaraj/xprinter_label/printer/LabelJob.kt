@@ -1,5 +1,7 @@
 package com.kmpgaraj.xprinter_label.printer
 
+import android.graphics.Bitmap
+
 /** The kinds of label the app can print. */
 enum class LabelType(val displayName: String) {
     EXPIRY("Expiry date"),
@@ -12,28 +14,28 @@ enum class LabelType(val displayName: String) {
             ADDRESS -> LabelSize(100, 150) // the common 4 x 6 in shipping label
         }
 
-    /** The smallest size this type needs, for display, or null when any size will do. */
+    /** The smallest size this type needs (width × height), for display, or null when any size will do. */
     val minimumSizeText: String?
         get() = when (this) {
             EXPIRY -> null
-            ADDRESS -> "6 × 4 cm"
+            ADDRESS -> "9 × 13.5 cm, upright"
         }
 
     /**
-     * Whether this type of label can be read at [size]. A framed address label
-     * holds up to three blocks of text, so it needs at least 6 × 4 cm in area
-     * and 4 cm on its short side, whichever way up the label is. Any size suits
-     * an expiry label.
+     * Whether this type of label can be read at [size]. The address label is a 4 x 6 in
+     * (10 x 15 cm) upright courier form with about two dozen lines, drawn at that size and
+     * scaled down to fit a smaller label. Below 9 x 13.5 cm the text gets too small to
+     * read, and a label that is wider than tall leaves most of the space unused.
+     * Any size suits an expiry label.
      */
     fun allows(size: LabelSize): Boolean = when (this) {
         EXPIRY -> true
-        ADDRESS -> minOf(size.widthMm, size.heightMm) >= ADDRESS_MIN_SHORT_SIDE_MM &&
-            size.widthMm * size.heightMm >= ADDRESS_MIN_AREA_MM2
+        ADDRESS -> size.widthMm >= ADDRESS_MIN_WIDTH_MM && size.heightMm >= ADDRESS_MIN_HEIGHT_MM
     }
 
     private companion object {
-        const val ADDRESS_MIN_SHORT_SIDE_MM = 40
-        const val ADDRESS_MIN_AREA_MM2 = 60 * 40
+        const val ADDRESS_MIN_WIDTH_MM = 90
+        const val ADDRESS_MIN_HEIGHT_MM = 135
     }
 }
 
@@ -69,52 +71,61 @@ sealed interface LabelContent {
     }
 
     /**
-     * Delivery label: the [receiver] ("TO"), optionally the [sender] ("FROM") and
-     * the [order] details, each printed in its own block. A block with nothing
-     * filled in is left off.
+     * A courier shipping label (4 x 6 in): the courier's details, the [sender] with a [logo],
+     * the [receiver], the [parcel], cash on delivery and a proof-of-delivery block with a box
+     * for the courier's sticker.
+     *
+     * Every field is optional. An empty one stays blank on the label, so it can be written by hand.
+     *
+     * The label is drawn by Compose, which needs a window, so the screen renders it and puts
+     * the result in [rendered] just before the job is printed; see `renderShippingLabelBitmap`.
      */
     data class Address(
-        val receiver: Party,
-        val sender: Party = Party(),
-        val order: Order = Order()
+        val sender: Sender,
+        val receiver: Receiver,
+        val parcel: Parcel,
+        val logo: Bitmap? = null,
+        /** The finished label, exactly the size of the label in printer dots. Set when it is time to print. */
+        val rendered: Bitmap? = null
     ) : LabelContent
 }
 
-/** What is in the parcel and how it is paid for. Free text, so units and currency are up to the user. */
-data class Order(
-    val number: String = "",
-    /** dd/MM/yyyy. */
-    val date: String = "",
-    /** Number of pieces. */
-    val items: String = "",
-    /** With its unit, for example "1.5 kg". */
-    val weight: String = "",
-    /** Cash on delivery: the amount the courier collects, with its currency. */
-    val cod: String = ""
+/** Who sends the parcel: the name and contact number printed next to the logo. */
+data class Sender(
+    val name: String = DEFAULT_NAME,
+    val contact: String = ""
 ) {
-    val isEmpty: Boolean get() = listOf(number, date, items, weight, cod).all { it.isBlank() }
+    /** True when there is nothing to clear: no contact number, and the name is still the default. */
+    val isEmpty: Boolean get() = contact.isBlank() && name == DEFAULT_NAME
+
+    companion object {
+        /** The sender's name until it is changed. */
+        const val DEFAULT_NAME = "SCENTEDSAIL PVT"
+    }
 }
 
-/**
- * One end of a parcel. Fields follow the order of a postal address (UPU S42 /
- * ISO 19160-4): addressee, delivery address, postcode and place, country.
- * An empty field is left off the label.
- */
-data class Party(
+/** Who gets the parcel and where to find them. */
+data class Receiver(
     val name: String = "",
     /** Street, number, flat; may span several lines. */
     val address: String = "",
-    /**
-     * Postcode and place on one line, in the order the destination country uses,
-     * for example "22767 HAMBURG" or "COLOMBO 00300".
-     */
-    val postcodeCity: String = "",
-    /** Destination country; printed in capitals on the last line. Leave empty for domestic mail. */
-    val country: String = "",
-    val phone: String = ""
-) {
-    val isEmpty: Boolean get() = listOf(name, address, postcodeCity, country, phone).all { it.isBlank() }
-}
+    val phone1: String = "",
+    val phone2: String = "",
+    val district: String = "",
+    val nearestCity: String = ""
+)
+
+/** The parcel itself and how it is paid for. Free text, so units and currency are up to the user. */
+data class Parcel(
+    /** dd/MM/yyyy. */
+    val issuedDate: String = "",
+    val orderNo: String = "",
+    val description: String = "",
+    /** With its unit, for example "1 kg". */
+    val weight: String = "",
+    /** Cash on delivery: the amount the courier collects. The label prints "Rs." in front of it. */
+    val codAmount: String = ""
+)
 
 /**
  * Everything needed to print one label design.

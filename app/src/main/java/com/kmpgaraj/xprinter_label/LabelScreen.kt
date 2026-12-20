@@ -1,6 +1,18 @@
 package com.kmpgaraj.xprinter_label
 
+import android.graphics.Bitmap
+import android.net.Uri
+import android.util.Log
 import android.util.TypedValue
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.border
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import com.kmpgaraj.xprinter_label.ui.FieldLabel
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -43,10 +55,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.Dp
@@ -57,8 +71,9 @@ import com.kmpgaraj.xprinter_label.printer.LabelContent
 import com.kmpgaraj.xprinter_label.printer.LabelJob
 import com.kmpgaraj.xprinter_label.printer.LabelSize
 import com.kmpgaraj.xprinter_label.printer.LabelType
-import com.kmpgaraj.xprinter_label.printer.Order
-import com.kmpgaraj.xprinter_label.printer.Party
+import com.kmpgaraj.xprinter_label.printer.Parcel
+import com.kmpgaraj.xprinter_label.printer.Receiver
+import com.kmpgaraj.xprinter_label.printer.Sender
 import com.kmpgaraj.xprinter_label.printer.PrinterUiState
 import com.kmpgaraj.xprinter_label.printer.UsbPrinterInfo
 import com.kmpgaraj.xprinter_label.printer.formatLabelDate
@@ -103,13 +118,21 @@ fun LabelScreen(
     onMessageShown: () -> Unit,
     modifier: Modifier = Modifier,
     /** The sender saved last time; the Sender form starts with it. */
-    initialSender: Party = Party(),
+    initialSender: Sender = Sender(),
     /** Called with the new sender whenever it is edited or cleared, so it can be saved. */
-    onSenderChanged: (Party) -> Unit = {},
+    onSenderChanged: (Sender) -> Unit = {},
     /** The Expiry record saved last time; the Expiry form starts with it. */
     initialExpiry: LabelContent.Expiry = LabelContent.Expiry(),
     /** Called with the new record on every edit, so the last one is always saved. */
-    onExpiryChanged: (LabelContent.Expiry) -> Unit = {}
+    onExpiryChanged: (LabelContent.Expiry) -> Unit = {},
+    /** The logo printed at the top of Address labels: the user's own, or the built-in one. */
+    initialLogo: Bitmap? = null,
+    /** Whether [initialLogo] is the user's own picture rather than the built-in logo. */
+    initialLogoCustom: Boolean = false,
+    /** Saves the picture at the Uri as the logo and returns it, or null if it is not a usable image. */
+    onLogoPicked: (Uri) -> Bitmap? = { null },
+    /** Forgets the user's own logo and returns the built-in one. */
+    onLogoReset: () -> Bitmap? = { null }
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(printerState.message) {
@@ -128,9 +151,27 @@ fun LabelScreen(
         expiry = it
         onExpiryChanged(it)
     }
-    var receiver by rememberSaveable(stateSaver = PartySaver) { mutableStateOf(Party()) }
-    var sender by rememberSaveable(stateSaver = PartySaver) { mutableStateOf(initialSender) }
-    var order by rememberSaveable(stateSaver = OrderSaver) { mutableStateOf(Order()) }
+    var sender by rememberSaveable(stateSaver = SenderSaver) { mutableStateOf(initialSender) }
+    var logo by remember { mutableStateOf(initialLogo) }
+    var customLogo by remember { mutableStateOf(initialLogoCustom) }
+    val scope = rememberCoroutineScope()
+    val pickLogo = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) {
+            // Reading and shrinking the picture takes a moment, so it is done off the main thread.
+            scope.launch(Dispatchers.IO) {
+                onLogoPicked(uri)?.let {
+                    logo = it
+                    customLogo = true
+                }
+            }
+        }
+    }
+    // True while an Address label is being drawn for printing, so Print is not pressed twice.
+    var preparingLabel by remember { mutableStateOf(false) }
+    val view = LocalView.current
+    var receiver by rememberSaveable(stateSaver = ReceiverSaver) { mutableStateOf(Receiver()) }
+    // A new parcel is issued today unless the date is changed.
+    var parcel by rememberSaveable(stateSaver = ParcelSaver) { mutableStateOf(Parcel(issuedDate = todayText())) }
     // Index into LabelSize.standard, or CUSTOM_SIZE for the typed-in size below.
     var sizeIndex by rememberSaveable {
         mutableStateOf(LabelSize.standard.indexOf(LabelSize.default))
@@ -163,46 +204,26 @@ fun LabelScreen(
     val columnGapMm = LabelSize.cmToMm(columnGapCm, 0..LabelJob.MAX_COLUMN_GAP_MM)
     // The gap only matters once there is more than one column.
     val columnsValid = columnCount != null && (columnCount == 1 || columnGapMm != null)
-    // Null until the required fields of the chosen label type are filled in.
+    // Null until there is something to print.
     val content: LabelContent? = when (type) {
         // Every field is optional, but at least one is needed to have anything to print.
         LabelType.EXPIRY ->
             expiry.takeUnless { it.isEmpty }
 
-        // The receiver needs a name and an address; the sender is optional.
-        LabelType.ADDRESS ->
-            if (receiver.name.isNotBlank() && receiver.address.isNotBlank()) {
-                LabelContent.Address(receiver, sender, order)
-            } else null
+        // Every field is optional too: an empty one stays blank on the label, to write by hand.
+        LabelType.ADDRESS -> LabelContent.Address(sender, receiver, parcel, logo)
     }
-    val canPrint = printerState.canPrint && content != null &&
+    val canPrint = printerState.canPrint && !preparingLabel && content != null &&
         labelSize != null && copyCount != null && copyCount > 0 && columnsValid
 
-    // What the preview shows while the form is still incomplete.
-    val previewContent: LabelContent = content ?: when (type) {
-        LabelType.EXPIRY -> LabelContent.Expiry(
-            mrp = "0.00",
-            mfd = "dd/mm/yyyy",
-            exp = "dd/mm/yyyy",
-            batchNo = "B-2041",
-            monthYearOnly = expiry.monthYearOnly
-        )
-
-        // A blank form shows a sample of both blocks; otherwise the preview is what will print.
-        LabelType.ADDRESS ->
-            if (receiver.isEmpty && sender.isEmpty && order.isEmpty) {
-                SampleAddress
-            } else {
-                LabelContent.Address(
-                    receiver.copy(
-                        name = receiver.name.ifBlank { "Receiver name" },
-                        address = receiver.address.ifBlank { "Street address" }
-                    ),
-                    sender,
-                    order
-                )
-            }
-    }
+    // What the preview shows while an Expiry label has nothing typed in yet.
+    val previewContent: LabelContent = content ?: LabelContent.Expiry(
+        mrp = "0.00",
+        mfd = "dd/mm/yyyy",
+        exp = "dd/mm/yyyy",
+        batchNo = "B-2041",
+        monthYearOnly = expiry.monthYearOnly
+    )
 
     // The diagnostic Test print needs a valid size and column layout, but not filled-in fields.
     val testJob = if (labelSize != null && columnsValid) {
@@ -236,32 +257,30 @@ fun LabelScreen(
 
             val detailsCard: @Composable () -> Unit = {
                 when (type) {
+                    // The header (logo and contact number) comes first, as it does on the label.
                     LabelType.ADDRESS -> Column(verticalArrangement = Arrangement.spacedBy(if (wide) 20.dp else 16.dp)) {
-                        PartyCard(
-                            title = "Receiver (TO)",
-                            party = receiver,
-                            onChange = { receiver = it },
-                            wide = wide,
-                            note = "Write the postcode and place in the order the destination country uses. " +
-                                "Place and country are printed in capitals, as the UPU letter-post rules ask. " +
-                                "Leave the country empty for domestic parcels."
-                        )
-                        PartyCard(
-                            title = "Sender (FROM)",
-                            party = sender,
+                        SenderCard(
+                            sender = sender,
+                            logo = logo,
+                            customLogo = customLogo,
                             onChange = {
                                 sender = it
                                 onSenderChanged(it)
                             },
-                            wide = wide,
-                            note = "Optional. Saved on this device and filled in next time. " +
-                                "Leave it empty to print the receiver only.",
                             onClear = {
-                                sender = Party()
-                                onSenderChanged(Party())
+                                sender = Sender()
+                                onSenderChanged(Sender())
+                            },
+                            onChooseLogo = {
+                                pickLogo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                            },
+                            onUseDefaultLogo = {
+                                logo = onLogoReset()
+                                customLogo = false
                             }
                         )
-                        OrderCard(order = order, onChange = { order = it }, wide = wide)
+                        ReceiverCard(receiver = receiver, onChange = { receiver = it }, wide = wide)
+                        ParcelCard(parcel = parcel, onChange = { parcel = it }, wide = wide)
                     }
 
                     LabelType.EXPIRY -> AppCard {
@@ -352,7 +371,7 @@ fun LabelScreen(
                                 ErrorText("Enter a size between ${LabelSize.MIN_MM / 10} and ${LabelSize.MAX_MM / 10} cm.")
                             } else {
                                 // A valid size that is too small for this type of label.
-                                ErrorText("${type.displayName} labels need at least ${type.minimumSizeText} (either way up).")
+                                ErrorText("${type.displayName} labels need at least ${type.minimumSizeText}.")
                             }
                         }
                     }
@@ -395,19 +414,19 @@ fun LabelScreen(
             }
 
             val printButton: @Composable () -> Unit = {
-                PrimaryButton(
-                    text = when {
-                        printerState.isPrinting -> "Printing..."
-                        copyCount != null && copyCount > 0 ->
-                            "Print $copyCount ${if (copyCount == 1) "label" else "labels"}"
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PrimaryButton(
+                        text = when {
+                            printerState.isPrinting -> "Printing..."
+                            copyCount != null && copyCount > 0 ->
+                                "Print $copyCount ${if (copyCount == 1) "label" else "labels"}"
 
-                        else -> "Print"
-                    },
-                    enabled = canPrint,
-                    loading = printerState.isPrinting,
-                    onClick = {
-                        onPrint(
-                            LabelJob(
+                            else -> "Print"
+                        },
+                        enabled = canPrint,
+                        loading = printerState.isPrinting,
+                        onClick = {
+                            val job = LabelJob(
                                 content = content!!,
                                 widthMm = labelSize!!.widthMm,
                                 heightMm = labelSize.heightMm,
@@ -415,9 +434,34 @@ fun LabelScreen(
                                 columns = columnCount!!,
                                 columnGapMm = columnGapMm ?: LabelJob.DEFAULT_COLUMN_GAP_MM
                             )
-                        )
-                    }
-                )
+                            if (content is LabelContent.Address) {
+                                // Compose draws the address label, so it is drawn here, where there is a window.
+                                scope.launch {
+                                    preparingLabel = true
+                                    try {
+                                        val drawn = renderShippingLabelBitmap(
+                                            host = view,
+                                            data = content.toShippingLabelData(),
+                                            widthPx = job.widthMm * LabelBitmapRenderer.DOTS_PER_MM,
+                                            heightPx = job.heightMm * LabelBitmapRenderer.DOTS_PER_MM,
+                                            senderLogo = content.logo
+                                        )
+                                        onPrint(job.copy(content = content.copy(rendered = drawn)))
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
+                                        Log.e("XPrinterLabel", "could not draw the address label", e)
+                                        snackbarHostState.showSnackbar("Could not draw the label: ${e.message}")
+                                    } finally {
+                                        preparingLabel = false
+                                    }
+                                }
+                            } else {
+                                onPrint(job)
+                            }
+                        }
+                    )
+                }
             }
 
             Column(Modifier.fillMaxSize()) {
@@ -486,159 +530,263 @@ private val ExpirySaver = listSaver<LabelContent.Expiry, Any>(
     }
 )
 
-/** Keeps a [Party] across rotation and process death. */
-private val PartySaver = listSaver<Party, String>(
-    save = { listOf(it.name, it.address, it.postcodeCity, it.country, it.phone) },
-    restore = { Party(it[0], it[1], it[2], it[3], it[4]) }
+/** Keeps a [Sender] across rotation and process death. */
+private val SenderSaver = listSaver<Sender, String>(
+    save = { listOf(it.name, it.contact) },
+    restore = { Sender(name = it[0], contact = it[1]) }
 )
 
-/** Keeps an [Order] across rotation and process death. */
-private val OrderSaver = listSaver<Order, String>(
-    save = { listOf(it.number, it.date, it.items, it.weight, it.cod) },
-    restore = { Order(it[0], it[1], it[2], it[3], it[4]) }
+/** The fields of the form as the label composable takes them. */
+private fun LabelContent.Address.toShippingLabelData() = ShippingLabelData(
+    senderName = sender.name,
+    senderTel = sender.contact,
+    issuedDate = parcel.issuedDate,
+    orderNo = parcel.orderNo,
+    receiverName = receiver.name,
+    address = receiver.address,
+    phone1 = receiver.phone1,
+    phone2 = receiver.phone2,
+    district = receiver.district,
+    nearestCity = receiver.nearestCity,
+    description = parcel.description,
+    weight = parcel.weight,
+    codAmount = parcel.codAmount
 )
 
-/** What the preview shows for a blank Address form: every block, so the layout is visible. */
-private val SampleAddress = LabelContent.Address(
-    receiver = Party(
-        name = "Receiver name",
-        address = "Street address",
-        postcodeCity = "POSTCODE CITY",
-        country = "COUNTRY",
-        phone = "+00 000 000 000"
-    ),
-    sender = Party(
-        name = "Sender name",
-        address = "Street address",
-        postcodeCity = "POSTCODE CITY",
-        country = "COUNTRY"
-    ),
-    order = Order(number = "0001", date = "dd/mm/yyyy", items = "1", weight = "0.0 kg")
+/** Keeps a [Receiver] across rotation and process death. */
+private val ReceiverSaver = listSaver<Receiver, String>(
+    save = { listOf(it.name, it.address, it.phone1, it.phone2, it.district, it.nearestCity) },
+    restore = { Receiver(it[0], it[1], it[2], it[3], it[4], it[5]) }
 )
 
-/** The order details of an Address label: what is sent and how it is paid for. All optional. */
+/** Keeps a [Parcel] across rotation and process death. */
+private val ParcelSaver = listSaver<Parcel, String>(
+    save = { listOf(it.issuedDate, it.orderNo, it.description, it.weight, it.codAmount) },
+    restore = { Parcel(it[0], it[1], it[2], it[3], it[4]) }
+)
+
+/** Today as dd/MM/yyyy, the form a picked date is held in. */
+private fun todayText(): String = SimpleDateFormat("dd/MM/yyyy", Locale.getDefault()).format(Date())
+
+/**
+ * The sender block of the label: a logo, the sender's name and the contact number (Tel).
+ * All three are saved between launches.
+ */
 @Composable
-private fun OrderCard(order: Order, onChange: (Order) -> Unit, wide: Boolean) {
+private fun SenderCard(
+    sender: Sender,
+    logo: Bitmap?,
+    /** Whether [logo] is the user's own picture; if so, the built-in one can be put back. */
+    customLogo: Boolean,
+    onChange: (Sender) -> Unit,
+    onClear: () -> Unit,
+    onChooseLogo: () -> Unit,
+    onUseDefaultLogo: () -> Unit
+) {
+    val c = MaterialTheme.palette
     AppCard {
-        CardTitle("Order details")
-        val numberField: @Composable (Modifier) -> Unit = { fieldModifier ->
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            CardTitle("Sender", Modifier.weight(1f))
+            if (!sender.isEmpty) {
+                GhostButton("Reset", onClear)
+            }
+        }
+        FieldLabel("Logo")
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            val shape = RoundedCornerShape(12.dp)
+            Box(
+                modifier = Modifier
+                    .size(72.dp)
+                    .clip(shape)
+                    .background(c.field)
+                    .border(1.5.dp, c.border, shape),
+                contentAlignment = Alignment.Center
+            ) {
+                if (logo != null) {
+                    Image(
+                        bitmap = logo.asImageBitmap(),
+                        contentDescription = "Logo",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize().padding(6.dp)
+                    )
+                } else {
+                    Text("No logo", color = c.placeholder, fontSize = 12.sp)
+                }
+            }
+            GhostButton(if (logo == null) "Choose logo" else "Change logo", onChooseLogo)
+            if (customLogo) {
+                GhostButton("Use built-in logo", onUseDefaultLogo)
+            }
+        }
+        LabeledTextField(
+            label = "Sender name",
+            value = sender.name,
+            onValueChange = { onChange(sender.copy(name = it)) },
+            placeholder = "e.g. SCENTEDSAIL PVT"
+        )
+        LabeledTextField(
+            label = "Contact number (Tel)",
+            value = sender.contact,
+            onValueChange = { onChange(sender.copy(contact = it)) },
+            placeholder = "e.g. 077 123 4567",
+            keyboardType = KeyboardType.Phone
+        )
+        NoteBox(
+            "Printed under the courier's details: the logo, then the name in bold with the Tel. " +
+                "The name, contact number and any logo you choose are saved on this device. " +
+                "A black logo on a white background prints best."
+        )
+    }
+}
+
+/** The receiver lines of the courier form: name, address, two phones, district and nearest city. */
+@Composable
+private fun ReceiverCard(receiver: Receiver, onChange: (Receiver) -> Unit, wide: Boolean) {
+    AppCard {
+        CardTitle("Receiver (TO)")
+        LabeledTextField(
+            label = "Receiver name",
+            value = receiver.name,
+            onValueChange = { onChange(receiver.copy(name = it)) },
+            placeholder = "Customer name"
+        )
+        LabeledTextField(
+            label = "Address",
+            value = receiver.address,
+            onValueChange = { onChange(receiver.copy(address = it)) },
+            placeholder = "Street, number, town",
+            multiline = true
+        )
+        val phone1Field: @Composable (Modifier) -> Unit = { fieldModifier ->
             LabeledTextField(
-                label = "Order no",
-                value = order.number,
-                onValueChange = { onChange(order.copy(number = it)) },
+                label = "Phone no. 01",
+                value = receiver.phone1,
+                onValueChange = { onChange(receiver.copy(phone1 = it)) },
                 modifier = fieldModifier,
-                placeholder = "e.g. 10234"
+                placeholder = "e.g. 077 123 4567",
+                keyboardType = KeyboardType.Phone
             )
         }
-        val dateField: @Composable (Modifier) -> Unit = { fieldModifier ->
-            DatePickerField("Order date", order.date, { onChange(order.copy(date = it)) }, fieldModifier)
-        }
-        val itemsField: @Composable (Modifier) -> Unit = { fieldModifier ->
-            NumberField("Items", order.items, { onChange(order.copy(items = it)) }, fieldModifier)
-        }
-        val weightField: @Composable (Modifier) -> Unit = { fieldModifier ->
+        val phone2Field: @Composable (Modifier) -> Unit = { fieldModifier ->
             LabeledTextField(
-                label = "Weight",
-                value = order.weight,
-                onValueChange = { onChange(order.copy(weight = it)) },
+                label = "Phone no. 02",
+                value = receiver.phone2,
+                onValueChange = { onChange(receiver.copy(phone2 = it)) },
                 modifier = fieldModifier,
-                placeholder = "e.g. 1.5 kg"
+                placeholder = "e.g. 071 123 4567",
+                keyboardType = KeyboardType.Phone
+            )
+        }
+        val districtField: @Composable (Modifier) -> Unit = { fieldModifier ->
+            LabeledTextField(
+                label = "District",
+                value = receiver.district,
+                onValueChange = { onChange(receiver.copy(district = it)) },
+                modifier = fieldModifier,
+                placeholder = "e.g. Colombo"
+            )
+        }
+        val nearestCityField: @Composable (Modifier) -> Unit = { fieldModifier ->
+            LabeledTextField(
+                label = "Nearest city",
+                value = receiver.nearestCity,
+                onValueChange = { onChange(receiver.copy(nearestCity = it)) },
+                modifier = fieldModifier,
+                placeholder = "e.g. Nugegoda"
             )
         }
         // Two to a row only when there is room; stacked on a phone.
         if (wide) {
             Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                numberField(Modifier.weight(1f))
-                dateField(Modifier.weight(1f))
+                phone1Field(Modifier.weight(1f))
+                phone2Field(Modifier.weight(1f))
             }
             Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                itemsField(Modifier.weight(1f))
-                weightField(Modifier.weight(1f))
+                districtField(Modifier.weight(1f))
+                nearestCityField(Modifier.weight(1f))
             }
         } else {
-            numberField(Modifier)
-            dateField(Modifier)
-            itemsField(Modifier)
-            weightField(Modifier)
+            phone1Field(Modifier)
+            phone2Field(Modifier)
+            districtField(Modifier)
+            nearestCityField(Modifier)
         }
-        LabeledTextField(
-            label = "Cash on delivery (COD)",
-            value = order.cod,
-            onValueChange = { onChange(order.copy(cod = it)) },
-            placeholder = "e.g. Rs. 2,500.00",
-            optional = true
-        )
-        NoteBox("Optional. Empty fields are not printed. COD is the amount the courier collects.")
+        NoteBox("Leave a field empty and it stays blank on the label, so you can write it by hand.")
     }
 }
 
-/** The fields of one end of a parcel, in the order of a postal address (UPU S42). */
+/** The parcel lines of the courier form: issued date, order no, description, weight and COD amount. */
 @Composable
-private fun PartyCard(
-    title: String,
-    party: Party,
-    onChange: (Party) -> Unit,
-    wide: Boolean,
-    note: String,
-    /** When given, a Clear button empties the card; it shows only while there is something to clear. */
-    onClear: (() -> Unit)? = null
-) {
+private fun ParcelCard(parcel: Parcel, onChange: (Parcel) -> Unit, wide: Boolean) {
     AppCard {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            CardTitle(title, Modifier.weight(1f))
-            if (onClear != null && !party.isEmpty) {
-                GhostButton("Clear", onClear)
-            }
-        }
-        LabeledTextField(
-            label = "Name",
-            value = party.name,
-            onValueChange = { onChange(party.copy(name = it)) },
-            placeholder = "Person or company"
-        )
-        LabeledTextField(
-            label = "Address",
-            value = party.address,
-            onValueChange = { onChange(party.copy(address = it)) },
-            placeholder = "Street, number, apartment",
-            multiline = true
-        )
-        val postcodeCityField: @Composable (Modifier) -> Unit = { fieldModifier ->
-            LabeledTextField(
-                label = "Postcode and city",
-                value = party.postcodeCity,
-                onValueChange = { onChange(party.copy(postcodeCity = it)) },
-                modifier = fieldModifier,
-                placeholder = "e.g. 22767 Hamburg"
+        CardTitle("Order details")
+        val issuedDateField: @Composable (Modifier) -> Unit = { fieldModifier ->
+            DatePickerField(
+                label = "Issued date",
+                value = parcel.issuedDate,
+                onDateSelected = { onChange(parcel.copy(issuedDate = it)) },
+                modifier = fieldModifier
             )
         }
-        val countryField: @Composable (Modifier) -> Unit = { fieldModifier ->
+        val orderNoField: @Composable (Modifier) -> Unit = { fieldModifier ->
             LabeledTextField(
-                label = "Country",
-                value = party.country,
-                onValueChange = { onChange(party.copy(country = it)) },
+                label = "Order no.",
+                value = parcel.orderNo,
+                onValueChange = { onChange(parcel.copy(orderNo = it)) },
                 modifier = fieldModifier,
-                placeholder = "e.g. Germany"
+                placeholder = "e.g. 10234"
+            )
+        }
+        val weightField: @Composable (Modifier) -> Unit = { fieldModifier ->
+            LabeledTextField(
+                label = "Weight",
+                value = parcel.weight,
+                onValueChange = { onChange(parcel.copy(weight = it)) },
+                modifier = fieldModifier,
+                placeholder = "e.g. 1 kg"
+            )
+        }
+        val codAmountField: @Composable (Modifier) -> Unit = { fieldModifier ->
+            LabeledTextField(
+                label = "COD amount",
+                value = parcel.codAmount,
+                onValueChange = { onChange(parcel.copy(codAmount = it)) },
+                modifier = fieldModifier,
+                placeholder = "e.g. 3,450.00"
             )
         }
         if (wide) {
             Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                postcodeCityField(Modifier.weight(1f))
-                countryField(Modifier.weight(1f))
+                issuedDateField(Modifier.weight(1f))
+                orderNoField(Modifier.weight(1f))
             }
         } else {
-            postcodeCityField(Modifier)
-            countryField(Modifier)
+            issuedDateField(Modifier)
+            orderNoField(Modifier)
         }
         LabeledTextField(
-            label = "Phone",
-            value = party.phone,
-            onValueChange = { onChange(party.copy(phone = it)) },
-            placeholder = "+94 77 123 4567",
-            optional = true,
-            keyboardType = KeyboardType.Phone
+            label = "Description",
+            value = parcel.description,
+            onValueChange = { onChange(parcel.copy(description = it)) },
+            placeholder = "e.g. Item (Perfume)"
         )
-        NoteBox(note)
+        if (wide) {
+            Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                weightField(Modifier.weight(1f))
+                codAmountField(Modifier.weight(1f))
+            }
+        } else {
+            weightField(Modifier)
+            codAmountField(Modifier)
+        }
+        NoteBox(
+            "COD is the cash the courier collects; the label prints \"Rs.\" in front of the amount. " +
+                "The proof of delivery block (name, NIC number, date, signature), with a box for " +
+                "the courier's sticker, is always printed blank for the receiver."
+        )
     }
 }
 
@@ -651,9 +799,12 @@ private fun columnSummary(copies: Int, columns: Int): String {
 }
 
 /**
- * The exact bitmap that will be printed, shown at the label's physical size on
- * screen (1 mm of label = 1 mm of screen). Rows wider than the screen scroll.
- * With several [columns] the whole row is shown, as the printer receives it.
+ * The label as it will be printed, shown at its physical size on screen (1 mm of
+ * label = 1 mm of screen). Rows wider than the screen scroll. With several [columns]
+ * the whole row is shown, as the printer receives it.
+ *
+ * An Expiry label is the exact bitmap that is sent to the printer. An Address label
+ * is the same Compose label that is drawn into the printed bitmap.
  */
 @Composable
 private fun PreviewCard(
@@ -671,7 +822,10 @@ private fun PreviewCard(
             LabelJob(content, it.widthMm, it.heightMm, columns = columns, columnGapMm = columnGapMm)
         }
     }
-    val image = remember(job) { job?.let { LabelBitmapRenderer.render(it).asImageBitmap() } }
+    val address = content as? LabelContent.Address
+    val image = remember(job) {
+        job?.takeIf { address == null }?.let { LabelBitmapRenderer.render(it).asImageBitmap() }
+    }
     // The platform's own mm unit uses the screen's real pixel density.
     fun mmToDp(mm: Int): Dp = with(density) {
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_MM, mm.toFloat(), metrics).toDp()
@@ -702,7 +856,7 @@ private fun PreviewCard(
                 .clip(RoundedCornerShape(14.dp))
                 .background(palette.stage)
         ) {
-            if (job == null || image == null) {
+            if (job == null) {
                 Text(
                     "Enter a valid label size to see the preview.",
                     color = palette.mute,
@@ -718,14 +872,29 @@ private fun PreviewCard(
                 ) {
                     // Centres a narrow row; a wide one grows past the viewport and scrolls.
                     Box(Modifier.widthIn(min = viewportWidth), contentAlignment = Alignment.Center) {
-                        Image(
-                            bitmap = image,
-                            contentDescription = "Label preview",
-                            contentScale = ContentScale.FillBounds,
-                            modifier = Modifier
-                                .size(mmToDp(job.rowWidthMm), mmToDp(job.heightMm))
-                                .shadow(3.dp)
-                        )
+                        val rowSize = Modifier.size(mmToDp(job.rowWidthMm), mmToDp(job.heightMm))
+                        if (address != null) {
+                            val labelData = address.toShippingLabelData()
+                            Row(
+                                rowSize.shadow(3.dp).background(Color.White),
+                                horizontalArrangement = Arrangement.spacedBy(mmToDp(job.columnGapMm))
+                            ) {
+                                repeat(job.columns) {
+                                    ShippingLabelSheet(
+                                        data = labelData,
+                                        modifier = Modifier.size(mmToDp(job.widthMm), mmToDp(job.heightMm)),
+                                        senderLogo = address.logo
+                                    )
+                                }
+                            }
+                        } else if (image != null) {
+                            Image(
+                                bitmap = image,
+                                contentDescription = "Label preview",
+                                contentScale = ContentScale.FillBounds,
+                                modifier = rowSize.shadow(3.dp)
+                            )
+                        }
                     }
                 }
             }

@@ -16,6 +16,7 @@ class MainActivity : ComponentActivity() {
     private val printerViewModel: PrinterViewModel by viewModels()
     private val senderStore by lazy { SenderStore(this) }
     private val expiryStore by lazy { ExpiryStore(this) }
+    private val logoStore by lazy { LogoStore(this) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -33,6 +34,10 @@ class MainActivity : ComponentActivity() {
                     onSenderChanged = senderStore::save,
                     initialExpiry = remember { expiryStore.load() },
                     onExpiryChanged = expiryStore::save,
+                    initialLogo = remember { logoStore.load() },
+                    initialLogoCustom = remember { logoStore.isCustom() },
+                    onLogoPicked = logoStore::save,
+                    onLogoReset = logoStore::reset,
                     onMessageShown = printerViewModel::messageShown
                 )
             }
